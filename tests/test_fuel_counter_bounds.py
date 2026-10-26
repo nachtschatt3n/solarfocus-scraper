@@ -60,31 +60,33 @@ def _reset():
 
 def test_the_live_counter_is_comfortably_inside_the_bounds():
     """A bound that the real value could drift into is a bound that will one
-    day reject good data."""
-    assert LO < LIVE < HI
-    assert LIVE - LO > 5_000, "lower bound too close to the live value"
+    day reject good data. The floor is 0 again: 70a2cb3's (10_000, ...) floor
+    rejected the heater's real counter reset on 2026-10-25 for a day. Dropped
+    digits are now caught by the bounded decrease guard instead, see below."""
+    assert LO == 0 < LIVE < HI
     # ~4_000 kg/year, so the ceiling should be many years away.
     assert (HI - LIVE) / 4_000 > 15, "upper bound too close for comfort"
 
 
-def test_a_dropped_leading_digit_is_rejected_by_bounds():
-    """16_348 -> 6_348. Under the old (0, 10_000_000) bounds this was in range,
-    so it reached the 3-cycle delta override — the mechanism that confirmed the
-    einschub_h corruption into the baseline."""
+def test_a_dropped_leading_digit_is_rejected_and_never_confirmable():
+    """16_348 -> 6_348, with no reset date beside it. Under the original
+    (0, 10_000_000) bounds this reached the 3-cycle override, the mechanism
+    that confirmed the einschub_h corruption into the baseline. It is now
+    stopped by the bounded decrease guard rather than by a lower bound."""
     _reset()
     rejected = m._sanity_check({FIELD: 6_348.0}, _Broker({FIELD: LIVE}),
                                allow_delta_override=True)
     assert FIELD in rejected
-    assert "out of bounds" in rejected[FIELD]
+    assert "not confirmable" in rejected[FIELD]
 
 
-def test_a_swallowed_decimal_is_rejected_by_bounds():
+def test_a_swallowed_decimal_is_rejected_and_never_confirmable():
     """16_348 -> 1_634.8."""
     _reset()
     rejected = m._sanity_check({FIELD: 1_634.8}, _Broker({FIELD: LIVE}),
                                allow_delta_override=True)
     assert FIELD in rejected
-    assert "out of bounds" in rejected[FIELD]
+    assert "not confirmable" in rejected[FIELD]
 
 
 def test_an_added_digit_is_rejected_by_bounds():

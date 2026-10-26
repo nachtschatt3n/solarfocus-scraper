@@ -23,7 +23,7 @@ from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
@@ -355,6 +355,12 @@ BBOXES: dict[str, FieldSpec] = {
     "anzahl_kesselstarts":            FieldSpec("betriebsstunden_p2", (430, 154, 100, 22), FIELD_NUM, "int"),
     "betriebsstunden_seit_wartung_h": FieldSpec("betriebsstunden_p2", (430, 189, 100, 22), FIELD_NUM, "float"),
     "pelletsverbrauch_kg":            FieldSpec("betriebsstunden_p2", (430, 224, 100, 22), FIELD_NUM, "float"),
+    # The date the heater's own fuel counter was last reset, printed on the same
+    # row ("ungef. Pelletsverbrauch (+/- 15%)  25.10.2026  19 kg"). It is what
+    # tells a genuine counter reset from a misread — see COUNTER_SINCE_FIELDS.
+    # Box chosen by robustness: reads "25.10.2026" in 165 of 192 candidates, and
+    # in 27 of 27 shifted neighbours of this one.
+    "pelletsverbrauch_seit":          FieldSpec("betriebsstunden_p2", (286, 224, 104, 28), FIELD_NUM, "str"),
     # Kessel screen
     # Same °C-suffix issue as outside_temperature / ww_ist_temp: original
     # widths included the unit text and tesseract was reading "° + C" as
@@ -597,34 +603,21 @@ SANITY_BOUNDS: dict[str, tuple[float, float]] = {
     "pelletsbetrieb_h":               (0, 1_000_000),
     "anzahl_kesselstarts":            (0, 1_000_000),
     "betriebsstunden_seit_wartung_h": (0, 1_000_000),
-    # Lower bound 10_000 (not 0) is the same protection the tight bounds give
-    # ww_ist_temp and puffer_temp_top, applied to the one counter that feeds
-    # real accounting.
+    # Floor is 0 again (2026-10-26). 70a2cb3 narrowed this to (10_000, 100_000)
+    # so a dropped leading digit (16_348 -> 6_348) failed BOUNDS rather than
+    # reaching the delta override. It also rejected a legitimate event: the
+    # heater's own counter was reset on 25.10.2026 and has counted up from zero
+    # since (19 kg a day later), so a valid reading was thrown away on every
+    # cycle for a day, the fuel meters stopped updating, and every cycle ran
+    # its sanity retry.
     #
-    # These run-meters are bounded (0, 1_000_000) because they grow without
-    # limit — which means the bounds layer can NEVER fire for them, and the
-    # invariant that protects every other field ("a bounds failure never
-    # advances the delta confirmation counter") gives them nothing. That is
-    # exactly the hole that let einschub_h round-trip 10x four times in 21 days
-    # and corrupt its Home Assistant long-term statistics badly enough to need
-    # a 241-adjustment recorder repair (2026-09-08).
-    #
-    # pelletsverbrauch_kg does not need the wide range. It is a lifetime fuel
-    # total, currently ~16_350 kg and rising ~4_000 kg/year, so 10_000 is far
-    # below anything reachable by a correct read and 100_000 is ~20 years out.
-    # A dropped leading digit (16_348 -> 6_348) or a swallowed decimal
-    # (1_634.8) now fails BOUNDS rather than reaching the 3-cycle delta
-    # override, so it can never be confirmed into the baseline.
-    #
-    # Prophylactic: this field has never actually misread. It is narrowed
-    # because it is the number the pellet meters, the Energy dashboard and the
-    # buy-signal all ultimately rest on, and it is the one counter where a
-    # confirmed misread would be expensive rather than merely wrong.
-    #
-    # If the boiler or its counter is ever replaced and this resets near zero,
-    # every read will be rejected until the lower bound is dropped — loudly,
-    # in the logs, rather than silently.
-    "pelletsverbrauch_kg":            (10_000, 100_000),
+    # The floor is no longer needed for what it was added for: since
+    # COUNTER_MAX_CONFIRMABLE_DECREASE_BUDGETS a drop of more than 40 kg is
+    # rejected every cycle and never confirmable, which covers dropped digits
+    # and swallowed decimals regardless of bounds. A genuine reset takes the
+    # separate, date-gated path in _counter_reset_verdict. The ceiling stays:
+    # an added digit (163_480) is still out of range.
+    "pelletsverbrauch_kg":            (0, 100_000),
     # Lower bound 10 (not -10) keeps OCR misreads where Tesseract drops
     # the leading digit of a 2-digit value ("44" → "4") from sneaking past
     # the delta_override breaker. Buffer tanks don't run below ~10°C in
@@ -896,6 +889,97 @@ def _delta_allowance(field: str, max_delta: float,
     scale = max(1.0, scale)
     return max_delta * scale, scale
 
+# Counters the heater itself can RESET, and the field holding the date of that
+# reset. A reset is a real event, not a misread — the heater's fuel counter went
+# 16_6xx -> 0 on 25.10.2026 — and without a path for it the monotonicity and
+# bounded-decrease guards would reject the new, correct value forever.
+#
+# The panel prints the reset date beside the value, which is what makes this
+# safe to automate: a misread cannot change the date. A reset is accepted only
+# when ALL of these hold, for DELTA_CONFIRM_THRESHOLD consecutive cycles:
+#   * the value dropped, and is small enough to be a fresh counter;
+#   * the date parses, is not in the future, and is NEWER than the last one we
+#     published — or, if we have none yet (first deploy), is within
+#     COUNTER_RESET_RECENT_DAYS, so an old date next to a misread value cannot
+#     qualify;
+#   * the value is the same figure counting up, not jumping around.
+# While it is pending, the date is held back with the value, so a restart in
+# the middle of the episode simply starts the confirmation again.
+COUNTER_SINCE_FIELDS: dict[str, str] = {"pelletsverbrauch_kg": "pelletsverbrauch_seit"}
+COUNTER_RESET_MAX_VALUE: dict[str, float] = {"pelletsverbrauch_kg": 2_000.0}
+COUNTER_RESET_MAX_STEP: dict[str, float] = {"pelletsverbrauch_kg": 40.0}
+COUNTER_RESET_RECENT_DAYS = 14
+_RESET_CONFIRM: dict[str, tuple[str, float, int]] = {}
+
+_DMY_RE = re.compile(r"(\d{2})\.(\d{2})\.(\d{4})")
+
+
+def _parse_dmy(raw: object) -> Optional[datetime]:
+    """dd.mm.yyyy -> datetime, or None. Strict: a garbled date must not qualify."""
+    if not isinstance(raw, str):
+        return None
+    mt = _DMY_RE.fullmatch(raw.strip())
+    if not mt:
+        return None
+    try:
+        return datetime(int(mt.group(3)), int(mt.group(2)), int(mt.group(1)))
+    except ValueError:
+        return None
+
+
+def _normalise_date_text(raw: object) -> Optional[str]:
+    """Pull a clean dd.mm.yyyy out of OCR text, or None."""
+    if not isinstance(raw, str):
+        return None
+    mt = _DMY_RE.search(raw.replace(",", ".").replace(" ", ""))
+    if not mt:
+        return None
+    text = mt.group(0)
+    return text if _parse_dmy(text) else None
+
+
+def _counter_reset_verdict(field: str, val: float, prev: float,
+                           values: dict[str, object], broker: Any,
+                           count_it: bool) -> Optional[str]:
+    """None: not a reset candidate (use the normal decrease handling).
+    "pending": looks like a reset, not yet confirmed — hold value AND date.
+    "accept": confirmed reset — publish both and re-baseline."""
+    since_field = COUNTER_SINCE_FIELDS.get(field)
+    if since_field is None or val >= prev:
+        return None
+    if val > COUNTER_RESET_MAX_VALUE.get(field, 0.0):
+        return None
+    new_text = values.get(since_field)
+    new_date = _parse_dmy(new_text)
+    if new_date is None:
+        return None
+    now = datetime.now()
+    if new_date.date() > now.date():
+        return None
+    old_date = _parse_dmy(broker.get_last(since_field)) if broker else None
+    if old_date is not None:
+        if new_date <= old_date:
+            return None
+    elif (now - new_date).days > COUNTER_RESET_RECENT_DAYS:
+        return None
+
+    if not count_it:
+        return "pending"
+    tracked = _RESET_CONFIRM.get(field)
+    step_ok = (tracked is not None and tracked[0] == new_text
+               and -0.5 <= val - tracked[1] <= COUNTER_RESET_MAX_STEP.get(field, 0.0))
+    count = tracked[2] + 1 if step_ok else 1
+    if count >= DELTA_CONFIRM_THRESHOLD:
+        _RESET_CONFIRM.pop(field, None)
+        event(logging.WARNING, "counter_reset_accepted",
+              "heater counter reset confirmed by a new reset date — re-baselining",
+              field=field, value=val, prev=prev, since=new_text,
+              confirmations=count)
+        return "accept"
+    _RESET_CONFIRM[field] = (str(new_text), val, count)
+    return "pending"
+
+
 def _counter_scale_repair(field: str, val: float, prev: float) -> Optional[float]:
     """Return `val` with its dropped decimal point restored, or None if `val`
     is not a dropped-decimal misread of a plausible reading.
@@ -1034,6 +1118,7 @@ SENSORS: dict[str, SensorMeta] = {
     "anzahl_kesselstarts":           SensorMeta("Kesselstarts", None, None, "total_increasing"),
     "betriebsstunden_seit_wartung_h": SensorMeta("Betriebsstunden seit Wartung", "h", "duration", "total_increasing"),
     "pelletsverbrauch_kg":           SensorMeta("Pelletsverbrauch", "kg", "weight", "total_increasing"),
+    "pelletsverbrauch_seit":         SensorMeta("Pelletsverbrauch seit"),
     # Kessel screen
     "puffer_temp_top":               SensorMeta("Puffer oben", "°C", "temperature", "measurement"),
     "puffer_temp_bottom":            SensorMeta("Puffer unten", "°C", "temperature", "measurement"),
@@ -3823,6 +3908,8 @@ def _ocr_all(img_by_screen: dict[str, Image.Image]) -> dict[str, object]:
         else:
             raw = ocr(img, spec.bbox, spec.config, invert=spec.invert, lcd=spec.lcd)
         parsed = _repair_dropped_decimal(field, parse_value(raw, spec.kind))
+        if field in COUNTER_SINCE_FIELDS.values():
+            parsed = _normalise_date_text(raw)
         out[field] = parsed
         if parsed is None:
             COORD.record_miss(field, spec.screen)
@@ -4056,6 +4143,23 @@ def _sanity_check(values: dict[str, object], broker: Optional[MqttBroker],
                 try:
                     prev = float(prev_str)
                     if val < prev:
+                        verdict = _counter_reset_verdict(
+                            field, float(val), prev, values, broker, allow_delta_override)
+                        if verdict == "accept":
+                            _DECREASE_CONFIRM.pop(field, None)
+                            _DELTA_CONFIRM.pop(field, None)
+                            continue
+                        if verdict == "pending":
+                            _DECREASE_CONFIRM.pop(field, None)
+                            rejected[field] = (
+                                f"{val} dropped from {prev}; reset date "
+                                f"{values.get(COUNTER_SINCE_FIELDS[field])} awaiting "
+                                f"confirmation")
+                            # Hold the date back too, so it can never run ahead
+                            # of the value it describes.
+                            rejected[COUNTER_SINCE_FIELDS[field]] = (
+                                "held until the counter reset is confirmed")
+                            continue
                         # Same N-confirmation breaker as MAX_DELTA_PER_CYCLE.
                         # Catches OCR-inflated retained baselines that have
                         # locked the counter at an unreachably-high value:
