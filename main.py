@@ -690,6 +690,7 @@ COUNTER_DISPLAY_DECIMALS: dict[str, int] = {
     "og_h": 0,
     "fussbodenheizung_h": 0,
     "anzahl_kesselstarts": 0,
+    "pelletsverbrauch_kg": 0,      # "947 kg" — whole kilograms
 }
 COUNTER_DEFAULT_DISPLAY_DECIMALS = 1
 
@@ -1460,7 +1461,9 @@ def ocr(img: Image.Image, region: tuple[int, int, int, int], config: str,
         big = c.resize((c.width * 2, c.height * 2), Image.LANCZOS)
     return _tesseract(big, lang=lang, config=config).strip()
 
-def parse_value(raw: str, kind: str) -> Optional[float | int | str]:
+def parse_value(raw: str, kind: str, whole: bool = False) -> Optional[float | int | str]:
+    """`whole`: the panel prints this field without a decimal point, so a
+    3-digit read is a 3-digit number, not a swallowed "NN.N"."""
     if kind == "str":
         return raw or None
     cleaned = raw.replace(",", ".").replace(" ", "").replace("°C", "").replace("%", "").strip()
@@ -1476,7 +1479,10 @@ def parse_value(raw: str, kind: str) -> Optional[float | int | str]:
         # 200 was chosen as a safe threshold: real percentages top out at 100,
         # temperatures top out near 150 °C even under peak burner load, and
         # no field this scraper reads legitimately exceeds 200 as a small int.
-        if "." not in cleaned and cleaned.isdigit() and len(cleaned) == 3 and val > 200:
+        # Not for whole-number fields: the fuel counter prints "947 kg", and
+        # reading that as 94.7 froze the HA counter at 200 for a month.
+        if (not whole and "." not in cleaned and cleaned.isdigit()
+                and len(cleaned) == 3 and val > 200):
             return float(f"{cleaned[:-1]}.{cleaned[-1]}")
         return val
     except ValueError:
@@ -3907,7 +3913,8 @@ def _ocr_all(img_by_screen: dict[str, Image.Image]) -> dict[str, object]:
             raw = ocr_digits_template(img, spec.bbox)
         else:
             raw = ocr(img, spec.bbox, spec.config, invert=spec.invert, lcd=spec.lcd)
-        parsed = _repair_dropped_decimal(field, parse_value(raw, spec.kind))
+        whole = COUNTER_DISPLAY_DECIMALS.get(field) == 0
+        parsed = _repair_dropped_decimal(field, parse_value(raw, spec.kind, whole))
         if field in COUNTER_SINCE_FIELDS.values():
             parsed = _normalise_date_text(raw)
         out[field] = parsed
