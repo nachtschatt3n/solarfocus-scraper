@@ -339,7 +339,12 @@ BBOXES: dict[str, FieldSpec] = {
     # occasionally read the "°" + "C" as a "7" digit, producing 177 from a
     # real "17 °C" — looks like a plausible number but is an obvious bounds
     # violation. Same fix as ww_ist_temp: narrow to digit-only (45 wide).
-    "outside_temperature":  FieldSpec("main", (550,  35,  45, 40), FIELD_NUM,  "float"),
+    # --psm 6, not FIELD_NUM's 7: a lone single-digit glyph ("9 °C") reads as
+    # empty under psm 7 unless the "°" is inside the box, which is what made
+    # the field vanish for hours on 2026-12-19 (and 11-02). psm 6 reads it
+    # with the unit excluded; two-digit values read the same under both.
+    "outside_temperature":  FieldSpec("main", (550,  35,  45, 40),
+                                      FIELD_NUM.replace("--psm 7", "--psm 6"), "float"),
     "status_text":          FieldSpec("main", (160, 448, 320, 28), FIELD_TEXT, "str", invert=True),
     # Betriebsstundenzähler page 1 (rows step ~35px starting at y=84)
     "saugzuggeblaese_h":          FieldSpec("betriebsstunden_p1", (430,  84, 100, 22), FIELD_NUM, "float"),
