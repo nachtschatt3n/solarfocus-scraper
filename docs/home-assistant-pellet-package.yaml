@@ -1,3 +1,10 @@
+# NOTE (2026-12-22): this file is the ORIGINAL install snapshot. The live
+# package is maintained in the hactl repo (generated/packages/pellet_*.yaml) and
+# has diverged: the `past 365 days` statistics sensor below was retired
+# 2026-08-01 (the recorder keeps 10 days, so it could not work), and the
+# `pellet_avg_per_*` sensors were rebuilt on long-term statistics and made
+# aware of the 2026-10-25 counter reset. Don't copy those parts from here.
+#
 # Home Assistant package for pellet-consumption tracking + alerts.
 #
 # Drop this into /config/packages/pellet.yaml and ensure the top of
